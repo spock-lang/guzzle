@@ -19,6 +19,8 @@ Please refer to [UPGRADING](UPGRADING.md) guide for upgrading to a major version
 - Reject HTTPS requests through a stream handler TLS proxy before connecting
 - Reject credentials in a stream handler raw transport proxy URL
 - Allow upper-case transport schemes in stream handler proxy URLs
+- Decode `x-gzip` responses in the stream handler
+- Trim trailing whitespace from stream handler reason phrases
 
 
 ## 8.7.1 - Upcoming
