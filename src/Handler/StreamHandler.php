@@ -1015,18 +1015,6 @@ final class StreamHandler
         #[\SensitiveParameter]
         array &$headers
     ) {
-        // Report a stream-open failure against the request passed here, not the
-        // Connection: close clone built for the wire.
-        $callerRequest = $request;
-
-        // HTTP/1.1 streams using the PHP stream wrapper require a
-        // Connection: close header
-        if ($request->getProtocolVersion() === '1.1'
-            && !$request->hasHeader('Connection')
-        ) {
-            $request = $request->withHeader('Connection', 'close');
-        }
-
         // Ensure SSL is verified by default
         if (!isset($options['verify'])) {
             $options['verify'] = true;
@@ -1055,10 +1043,10 @@ final class StreamHandler
 
         // Resolve the proxy unconditionally (option first, then environment),
         // so an env-configured proxy applies even when no proxy option is set.
-        $this->applyProxy($callerRequest, $context, $options['proxy'] ?? null);
+        $this->applyProxy($request, $context, $options['proxy'] ?? null);
         $this->applyProxyTls($request, $context, $options);
 
-        self::rejectCryptoGroups($callerRequest, $options);
+        self::rejectCryptoGroups($request, $options);
 
         if (isset($options['stream_context'])) {
             $streamContext = $options['stream_context'];
@@ -1107,7 +1095,7 @@ final class StreamHandler
                 $uri = $uri->withHost($address);
             }
 
-            $resource = $this->openStream($callerRequest, $uri, $context, $params, $idleTimeout, $timeout, $deadline, $headers, $addresses !== []);
+            $resource = $this->openStream($request, $uri, $context, $params, $idleTimeout, $timeout, $deadline, $headers, $addresses !== []);
             if ($resource !== null) {
                 break;
             }
@@ -1138,7 +1126,7 @@ final class StreamHandler
      */
     private function openStream(
         #[\SensitiveParameter]
-        RequestInterface $callerRequest,
+        RequestInterface $request,
         #[\SensitiveParameter]
         UriInterface $uri,
         #[\SensitiveParameter]
@@ -1175,7 +1163,7 @@ final class StreamHandler
         $failedToOpen = false;
 
         try {
-            $resource = $this->createResource(function () use ($uri, $contextResource, $idleTimeout, $timeout, &$deadline, &$headers, $callerRequest, &$failedToOpen) {
+            $resource = $this->createResource(function () use ($uri, $contextResource, $idleTimeout, $timeout, &$deadline, &$headers, $request, &$failedToOpen) {
                 $deadline = $timeout > 0 ? Clock::now() + $timeout / 1000 : null;
 
                 // Blank the from ini setting for the transfer so ambient
@@ -1208,12 +1196,12 @@ final class StreamHandler
                 // PHP's HTTP wrapper takes the end of the stream for the end of
                 // the header block.
                 if (\stream_get_meta_data($resource)['eof']) {
-                    throw new NetworkException('The connection closed before a complete response header block was received', $callerRequest);
+                    throw new NetworkException('The connection closed before a complete response header block was received', $request);
                 }
 
                 // Any further header blocks are read under the context timeout.
                 try {
-                    $headers = self::readResponseHeaders($callerRequest, $resource, $deadline);
+                    $headers = self::readResponseHeaders($request, $resource, $deadline);
                 } catch (\Throwable $e) {
                     // The exception's trace would keep the connection open.
                     \fclose($resource);
@@ -1234,7 +1222,7 @@ final class StreamHandler
                 return $resource;
             }, $uri);
         } catch (ProgressCallbackException $e) {
-            throw new RequestException('An error was encountered during the progress event', $callerRequest, 0, $e->getPrevious());
+            throw new RequestException('An error was encountered during the progress event', $request, 0, $e->getPrevious());
         } catch (TransferException $e) {
             throw $e;
         } catch (\RuntimeException $e) {
@@ -1245,7 +1233,7 @@ final class StreamHandler
                 && $deadline !== null
                 && Clock::now() >= $deadline - self::TIMER_SLACK_MS / 1000
             ) {
-                throw new NetworkTimeoutException('Timed out while receiving the response headers', $callerRequest, $e);
+                throw new NetworkTimeoutException('Timed out while receiving the response headers', $request, $e);
             }
 
             // What a callback throws during the open is not a failed connect.
@@ -1253,7 +1241,7 @@ final class StreamHandler
                 return null;
             }
 
-            throw self::createStreamFailureException($e->getMessage(), $callerRequest, $e, $streamErrorCodes);
+            throw self::createStreamFailureException($e->getMessage(), $request, $e, $streamErrorCodes);
         } finally {
             $captureStreamErrors = false;
         }
@@ -1746,6 +1734,12 @@ final class StreamHandler
 
                 $headers .= "$name: $val\r\n";
             }
+        }
+
+        // HTTP/1.1 streams using the PHP stream wrapper require a
+        // Connection: close header
+        if ($request->getProtocolVersion() === '1.1' && !$request->hasHeader('Connection')) {
+            $headers .= "Connection: close\r\n";
         }
 
         $context = [
