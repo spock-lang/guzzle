@@ -47,6 +47,10 @@ final class InflateBodyStream implements StreamInterface
 
     private bool $finished = false;
 
+    private bool $canRetryRaw = false;
+
+    private string $retryBuffer = '';
+
     private int $trailingAllowance = 0;
 
     private bool $detachable = true;
@@ -169,6 +173,10 @@ final class InflateBodyStream implements StreamInterface
 
             $encoded = $stream->read(self::CHUNK_SIZE);
             if ($encoded === '') {
+                if ($this->header !== '' && $stream->eof()) {
+                    throw $this->fail(self::INVALID_DATA);
+                }
+
                 return '';
             }
 
@@ -222,7 +230,6 @@ final class InflateBodyStream implements StreamInterface
 
     private function inflate(string $encoded, ?int $encoding = null): string
     {
-        $retry = false;
         if ($this->context === null) {
             $this->header .= $encoded;
             if (\strlen($this->header) < 2) {
@@ -240,13 +247,24 @@ final class InflateBodyStream implements StreamInterface
             // format the way zlib does for the window bits 15 + 32 that the
             // zlib.inflate filter is given.
             $encoding = $encoding ?? (\strncmp($encoded, "\x1f\x8b", 2) === 0 ? \ZLIB_ENCODING_GZIP : \ZLIB_ENCODING_DEFLATE);
-            $retry = $this->deflate && $encoding === \ZLIB_ENCODING_DEFLATE;
+            $this->canRetryRaw = $this->deflate && $encoding === \ZLIB_ENCODING_DEFLATE;
+            $this->retryBuffer = '';
             $context = \inflate_init($encoding);
             if ($context === false) {
                 throw $this->fail(self::INVALID_DATA);
             }
 
             $this->context = $context;
+        }
+
+        $retryCandidate = null;
+        if ($this->canRetryRaw) {
+            if ($this->retryBuffer === '' || \strlen($this->retryBuffer) + \strlen($encoded) <= self::CHUNK_SIZE) {
+                $retryCandidate = $this->retryBuffer.$encoded;
+            } else {
+                $this->canRetryRaw = false;
+                $this->retryBuffer = '';
+            }
         }
 
         $readBefore = \inflate_get_read_len($this->context);
@@ -264,20 +282,31 @@ final class InflateBodyStream implements StreamInterface
         }
 
         if ($decoded === false) {
-            // Like libcurl, decode deflate data that zlib rejects in the first
-            // call as raw deflate, which may be followed by up to 4 unknown
-            // bytes such as the checksum of a zlib stream missing its header.
-            if ($retry) {
+            // Like libcurl, decode deflate data that zlib rejects before any
+            // output is produced as raw deflate, which may be followed by up to
+            // 4 unknown bytes such as the checksum of a zlib stream missing its
+            // header.
+            if ($retryCandidate !== null) {
                 $this->context = null;
+                $this->canRetryRaw = false;
+                $this->retryBuffer = '';
                 $this->trailingAllowance = 4;
 
-                return $this->inflate($encoded, \ZLIB_ENCODING_RAW);
+                return $this->inflate($retryCandidate, \ZLIB_ENCODING_RAW);
             }
 
             throw $this->fail(self::INVALID_DATA);
         }
 
         $this->finished = \inflate_get_status($this->context) === \ZLIB_STREAM_END;
+        if ($this->canRetryRaw) {
+            if ($decoded !== '' || $this->finished) {
+                $this->canRetryRaw = false;
+                $this->retryBuffer = '';
+            } else {
+                $this->retryBuffer = (string) $retryCandidate;
+            }
+        }
         if ($this->finished) {
             $consumed = \inflate_get_read_len($this->context) - $readBefore;
             if ($consumed < 0) {
@@ -319,6 +348,8 @@ final class InflateBodyStream implements StreamInterface
     {
         $this->stream = null;
         $this->context = null;
+        $this->canRetryRaw = false;
+        $this->retryBuffer = '';
         $this->buffer = '';
         $this->offset = 0;
     }
